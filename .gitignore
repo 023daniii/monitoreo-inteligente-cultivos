@@ -1,0 +1,21 @@
+# Credenciales locales (se versiona solo .env.example)
+.env
+
+# Entorno virtual y cachés de Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Compilación de Maven
+java/target/
+
+# Fotos propias guardadas desde la aplicación (solo locales)
+datos/fotos/
+
+# IDE y sistema operativo
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

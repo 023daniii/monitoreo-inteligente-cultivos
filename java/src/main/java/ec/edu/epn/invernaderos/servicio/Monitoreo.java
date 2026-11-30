@@ -33,6 +33,7 @@ public final class Monitoreo {
         var dao = new MonitoreoDao(conexion);
         var registro = dao.registrar(lectura, origen);
         if (registro.nuevo()) {
+            dao.bloquearInvernadero(registro.id());
             for (var regla : dao.reglasAplicables(registro.id())) {
                 if (regla.seActivaCon(lectura.valor()) && !dao.hayPendiente(registro.id(), regla)) {
                     dao.crearAlerta(registro.id(), regla, lectura.fecha());

@@ -1,6 +1,7 @@
 package ec.edu.epn.invernaderos.servicio;
 
 import ec.edu.epn.invernaderos.config.Conexion;
+import ec.edu.epn.invernaderos.dao.MonitoreoDao;
 import ec.edu.epn.invernaderos.modelo.Medicion;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -40,8 +41,9 @@ public final class SimuladorSensores {
             conexion.setAutoCommit(false);
             try {
                 // Serializa el botón y el medidor automático para este invernadero.
-                try (var lock = conexion.prepareStatement("SELECT pg_advisory_xact_lock(73124, ?)")) {
-                    lock.setInt(1, idInvernadero);
+                try (var lock = conexion.prepareStatement("SELECT pg_advisory_xact_lock(?, ?)")) {
+                    lock.setInt(1, MonitoreoDao.LLAVE_INVERNADERO);
+                    lock.setInt(2, idInvernadero);
                     lock.execute();
                 }
                 var resultado = registrarLote(conexion, idInvernadero, soloPendientes);
