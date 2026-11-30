@@ -75,3 +75,26 @@ jobs:
         with:
           name: Invernaderos-windows
           path: dist/Invernaderos
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Levantar todo con Docker (base, medidor y memoria visual)
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait
+
+      - name: Comprobar la memoria visual con CLIP real
+        run: |
+          curl -fsS http://127.0.0.1:8000/salud | tee salud.json
+          python3 -c "import json; d = json.load(open('salud.json')); assert d['referencias'] == 200, d"
+          curl -fsS --data-binary @datos/consultas/tizon-tardio-01.jpg http://127.0.0.1:8000/vector \
+            | python3 -c "import json, sys; v = json.load(sys.stdin)['vector']; assert len(v) == 512; print('vector', len(v))"
+          curl -fsS -o /dev/null -w "foto HTTP %{http_code}\n" \
+            "http://127.0.0.1:8000/foto?ruta=datos/referencias/sana-04.jpg"
+
+      - name: Registros si algo falla
+        if: failure()
+        run: docker compose logs --no-color
