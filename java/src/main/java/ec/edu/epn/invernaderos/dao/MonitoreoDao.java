@@ -10,6 +10,9 @@ import java.util.List;
 import java.time.LocalDateTime;
 
 public final class MonitoreoDao {
+    /** Llave de pg_advisory_xact_lock(llave, id_invernadero) que serializa mediciones y alertas por invernadero. */
+    public static final int LLAVE_INVERNADERO = 73124;
+
     private final Connection conexion;
 
     public MonitoreoDao(Connection conexion) {
@@ -136,6 +139,24 @@ public final class MonitoreoDao {
             }
         }
         return alertas;
+    }
+
+    /**
+     * Bloquea el invernadero de la medición hasta que termine la transacción.
+     * Así el medidor automático y una lectura manual no revisan "hayPendiente" al mismo tiempo
+     * y no crean dos alertas pendientes iguales. Usa la misma llave que SimuladorSensores.
+     */
+    public void bloquearInvernadero(long medicion) throws SQLException {
+        String bloquear = """
+            SELECT pg_advisory_xact_lock(?, s.id_invernadero)
+            FROM medicion m JOIN sensor s USING (id_sensor)
+            WHERE m.id_medicion = ?
+            """;
+        try (var sentencia = conexion.prepareStatement(bloquear)) {
+            sentencia.setInt(1, LLAVE_INVERNADERO);
+            sentencia.setLong(2, medicion);
+            sentencia.execute();
+        }
     }
 
     /** ¿Ya hay una alerta pendiente de esta regla para este cultivo y este sensor? Evita repetir el mismo aviso cada hora. */
