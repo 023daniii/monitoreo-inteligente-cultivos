@@ -16,8 +16,10 @@ import javafx.scene.input.TransferMode;
 import javafx.scene.layout.*;
 import javafx.stage.FileChooser;
 
-import java.nio.file.Files;
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -25,19 +27,18 @@ import java.util.concurrent.Callable;
 import java.util.function.Consumer;
 
 /**
- * Memoria visual: el agricultor sube una foto, Java pide su vector a Python y busca con pgvector
- * las 5 referencias más parecidas. El diagnóstico y la solución se muestran solo al elegir una de ellas.
+ * Memoria visual: el agricultor sube una foto, Java pide su vector al servicio de Python (Docker)
+ * y busca con pgvector las 5 referencias más parecidas. El diagnóstico y la solución se muestran solo al elegir una de ellas.
  */
 public final class PanelFotos extends VBox {
     private record Cultivo(int id, String nombre) {
         @Override public String toString() { return nombre; }
     }
-    private record Busqueda(int total, List<Referencia> referencias) {}
+    private record Busqueda(int total, List<Referencia> referencias, Map<Long, byte[]> imagenes) {}
 
     private static final Diagnostico SIN_DIAGNOSTICO = new Diagnostico(null, "Sin diagnóstico");
     private final MemoriaVisual memoria = new MemoriaVisual();
     private final FotoDao fotos = new FotoDao();
-    private final Path raiz = memoria.raiz();
 
     private final ImageView vista = new ImageView();
     private final Label archivo = new Label("Foto JPG o PNG de la planta");
@@ -87,8 +88,8 @@ public final class PanelFotos extends VBox {
         selector.setTitle("Elegir foto de la planta");
         selector.getExtensionFilters().add(new FileChooser.ExtensionFilter("Fotos JPG y PNG",
             "*.jpg", "*.jpeg", "*.png", "*.JPG", "*.JPEG", "*.PNG"));
-        var consultas = raiz.resolve("datos/consultas").toFile();
-        if (consultas.isDirectory()) selector.setInitialDirectory(consultas);
+        var consultas = MemoriaVisual.carpetaConsultas();
+        if (consultas != null) selector.setInitialDirectory(consultas.toFile());
         elegir.setOnAction(e -> {
             var elegido = selector.showOpenDialog(getScene().getWindow());
             if (elegido != null) seleccionar(elegido.toPath());
@@ -218,27 +219,39 @@ public final class PanelFotos extends VBox {
         estadoBusqueda.setText("Calculando el vector de la foto y comparando con pgvector…");
         ejecutar(() -> {
             int total = fotos.totalReferencias();
-            if (total == 0) return new Busqueda(0, List.of());
-            return new Busqueda(total, fotos.buscarSimilares(memoria.vector(foto)));
+            if (total == 0) return new Busqueda(0, List.of(), Map.of());
+            var parecidas = fotos.buscarSimilares(memoria.vector(foto));
+            // Las fotos están en el servicio de Docker; se piden aquí, fuera del hilo de la interfaz.
+            var imagenes = new HashMap<Long, byte[]>();
+            for (var referencia : parecidas) {
+                try {
+                    var bytes = memoria.imagen(referencia.ruta());
+                    if (bytes != null) imagenes.put(referencia.id(), bytes);
+                } catch (IOException sinFoto) {
+                    // Se muestra la similitud aunque falte la imagen.
+                }
+            }
+            return new Busqueda(total, parecidas, imagenes);
         }, busqueda -> {
             if (busqueda.total() == 0) {
                 estadoBusqueda.setText("La colección todavía no tiene fotos de referencia.");
                 cargarReferencias.setVisible(true);
                 return;
             }
-            for (var referencia : busqueda.referencias()) resultados.getChildren().add(miniatura(referencia));
+            for (var referencia : busqueda.referencias()) {
+                resultados.getChildren().add(miniatura(referencia, busqueda.imagenes().get(referencia.id())));
+            }
             estadoBusqueda.setText("Comparada con " + busqueda.total() + " fotos. Elige la que más se parezca "
                 + "a tu planta para ver su diagnóstico.");
         }, error -> estadoBusqueda.setText("No se pudo buscar: " + mensaje(error)), true);
     }
 
-    private ToggleButton miniatura(Referencia referencia) {
+    private ToggleButton miniatura(Referencia referencia, byte[] foto) {
         var mini = new ImageView();
         mini.setFitWidth(106);
         mini.setFitHeight(90);
         mini.setPreserveRatio(true);
-        var ruta = raiz.resolve(referencia.ruta()).normalize();
-        if (ruta.startsWith(raiz) && Files.isRegularFile(ruta)) mini.setImage(new Image(ruta.toUri().toString(), 160, 160, true, true));
+        if (foto != null) mini.setImage(new Image(new ByteArrayInputStream(foto), 160, 160, true, true));
         var parecido = new Label(String.format(Locale.ROOT, "Similitud %.0f %%", referencia.similitud() * 100));
         var caja = new VBox(4, mini, parecido);
         caja.setAlignment(Pos.CENTER);
@@ -249,15 +262,15 @@ public final class PanelFotos extends VBox {
         boton.setOnAction(e -> {
             resultados.getChildren().forEach(n -> { if (n != boton) ((ToggleButton) n).setSelected(false); });
             boton.setSelected(true);
-            mostrarDiagnostico(referencia, ruta);
+            mostrarDiagnostico(referencia, foto);
         });
         return boton;
     }
 
-    private void mostrarDiagnostico(Referencia referencia, Path ruta) {
+    private void mostrarDiagnostico(Referencia referencia, byte[] foto) {
         ejecutar(() -> fotos.detalle(referencia.id()), d -> {
             if (d == null) return;
-            vistaDetalle.setImage(Files.isRegularFile(ruta) ? new Image(ruta.toUri().toString(), 600, 600, true, true) : null);
+            vistaDetalle.setImage(foto == null ? null : new Image(new ByteArrayInputStream(foto), 600, 600, true, true));
             tituloDiagnostico.setText(d.diagnostico() == null ? "Foto sin diagnóstico registrado" : d.diagnostico());
             descripcion.setText(d.descripcion() == null ? (d.etiqueta() == null ? "" : d.etiqueta()) : d.descripcion());
             recomendacion.setText(d.recomendacion() == null ? "Sin recomendación registrada." : d.recomendacion());
@@ -269,8 +282,8 @@ public final class PanelFotos extends VBox {
     }
 
     private void cargar() {
-        estadoBusqueda.setText("Cargando las 200 fotos de referencia. La primera vez se descarga CLIP (338 MiB) "
-            + "y puede tardar varios minutos…");
+        estadoBusqueda.setText("Cargando las 200 fotos de referencia en la memoria visual. "
+            + "Puede tardar unos minutos…");
         ejecutar(memoria::cargarReferencias, r -> {
             estadoBusqueda.setText(r.get("nuevas").getAsInt() + " fotos registradas de " + r.get("total").getAsInt() + ".");
             if (seleccionada != null) buscar();

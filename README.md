@@ -10,16 +10,19 @@ El sistema responde dos preguntas del agricultor:
 ## Quién hace qué
 
 ```text
-JavaFX (Java) ── JDBC ──────────────► PostgreSQL 17 + pgvector
-   │  1. pide el vector de la foto        ▲   3. Java busca las 5 más cercanas (<=>)
-   ▼                                      │
-Python + CLIP ── 2. vector de 512 ────────┘   (Python también guarda los vectores de las 200 referencias)
+                         ┌──────────── Docker ─────────────────────────┐
+JavaFX (Invernaderos.exe) ── JDBC ──► PostgreSQL 17 + pgvector          │
+   │  1. manda la foto por HTTP   │       ▲   3. Java busca las 5 más   │
+   ▼                              │       │      cercanas (<=>)         │
+servicio "memoria" (Python + CLIP) ── 2. vector de 512 ──┘              │
+                         │  medidor horario (Java)                      │
+                         └──────────────────────────────────────────────┘
 ```
 
 | Parte | Responsabilidad |
 | --- | --- |
-| **Java + JavaFX** | Programa principal: interfaz, simulación de mediciones, alertas, buzón y búsqueda por similitud con pgvector (`FotoDao`). |
-| **Python** (`python/memoria_visual.py`) | Solo convierte fotos en vectores CLIP ViT-B/32 y los guarda. JavaFX lo abre una vez como proceso auxiliar, así el modelo se carga una sola vez por sesión. |
+| **Java + JavaFX** | Programa principal: interfaz, simulación de mediciones, alertas, buzón y búsqueda por similitud con pgvector (`FotoDao`). Se entrega como `Invernaderos.exe`. |
+| **Python** (`python/memoria_visual.py`) | Servicio `memoria` en Docker: convierte fotos en vectores CLIP ViT-B/32, los guarda y sirve las fotos. Al arrancar carga solo las 200 referencias. JavaFX le habla por HTTP (`http://127.0.0.1:8000`). |
 | **PostgreSQL + pgvector** | Las 9 tablas del MER, restricciones, disparadores de coherencia y la distancia coseno entre vectores. |
 
 ## Estructura
@@ -27,32 +30,41 @@ Python + CLIP ── 2. vector de 512 ────────┘   (Python tamb
 ```text
 database/   01_esquema.sql · 02_catalogos.sql · 03_datos_demo.sql · pruebas.sql · Dockerfile
 java/       Proyecto Maven (interfaz, DAO, servicios, pruebas JUnit) · Dockerfile del medidor horario
-python/     memoria_visual.py · preparar.py · requirements.txt · test_memoria_visual.py
+python/     memoria_visual.py · requirements.txt · test_memoria_visual.py · Dockerfile del servicio de IA
 datos/      referencias/ (200 fotos + referencias.csv) · consultas/ (8 fotos para probar) · fotos/ (fotos propias, local)
 docs/       Informe, MER editable (.erd.json), diagrama y datos ilustrativos del diseño
+empaquetar.ps1          Crea Invernaderos.exe con jpackage
+.github/workflows/      Pruebas (SQL, JUnit, Python) y ejecutable de Windows en cada push
 ```
 
-## Ejecutar en Windows (PowerShell)
+## Ejecutar en Windows
 
-Necesitas Docker Desktop, JDK 17 o posterior, Maven 3.9 o posterior y Python 3.12. Desde la carpeta del repositorio:
+Solo necesitas **Docker Desktop** abierto. Desde la carpeta del repositorio, en PowerShell:
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 docker compose up -d --build --wait
-py -3.12 .\python\preparar.py
-mvn -f .\java\pom.xml javafx:run
 ```
 
-- `docker compose up` crea la base con el esquema, los catálogos (incluidos los 8 diagnósticos) y los datos de demostración, y arranca el **medidor**, que toma una lectura por sensor cada hora aunque la ventana esté cerrada.
-- `preparar.py` crea `.venv`, instala CLIP y **carga las 200 fotos de referencia**. La primera vez descarga el modelo (unos 338 MiB) y tarda unos minutos.
+Después abre **`Invernaderos.exe`**. No hace falta instalar Java ni Python: el paquete trae su propio Java.
+
+- `docker compose up` crea la base con el esquema, los catálogos y los datos de demostración; arranca el **medidor**, que toma una lectura por sensor cada hora aunque la ventana esté cerrada, y el servicio **memoria**, que carga solo las **200 fotos de referencia**.
+- La primera vez construye la imagen de IA (descarga PyTorch y CLIP, unos 1,5 GB en total) y tarda varios minutos. Las siguientes veces arranca en segundos.
+- Para apagarlo: `docker compose down`. Los datos quedan guardados en el volumen de Docker.
+
+### De dónde sale Invernaderos.exe
+
+- **Desde GitHub:** cada push ejecuta el flujo *Pruebas y ejecutable*. En la pestaña **Actions**, abre la última ejecución y descarga el artefacto **Invernaderos-windows**. Descomprímelo y abre `Invernaderos.exe`.
+- **En tu equipo** (necesitas JDK 17+ y Maven 3.9+ solo para generarlo): `.\empaquetar.ps1`. Queda en `dist\Invernaderos\Invernaderos.exe`.
+- **Sin ejecutable, para desarrollar:** `mvn -f .\java\pom.xml javafx:run`.
 
 ## Recorrido de demostración
 
 1. **Sensores.** Elige *Finca San José → Invernadero A2* y pulsa **Medir sensores**. Los valores siguen un ciclo diario realista (más calor al mediodía).
 2. **Alerta.** Abre **Ingresar una lectura individual**, elige `SEN-TEMP-A2`, escribe `34.2` y guarda. Se crea una alerta por la regla *temperatura > 30 °C*. Si vuelves a registrar otra temperatura alta, no se repite la alerta mientras siga pendiente. Una lectura de más de 35 °C sí abre la alerta crítica.
 3. **Buzón de alertas.** Selecciona la alerta, adjunta una foto de evidencia si quieres y pulsa **Marcar como resuelta**.
-4. **Imágenes.** Pulsa **Elegir foto** (se abre `datos/consultas`), elige por ejemplo `tizon-tardio-01.jpg` y pulsa **Buscar parecidas**. Aparecen 5 fotos con su porcentaje de similitud, sin diagnóstico. Al pulsar una se muestran su **diagnóstico, descripción, qué hacer** y su fuente.
-5. Para guardar una foto propia, elige el cultivo, el diagnóstico si ya lo confirmaste y pulsa **Guardar foto del cultivo**.
+4. **Imágenes.** Pulsa **Elegir foto** (abre `datos/consultas` si la aplicación está dentro de la carpeta del proyecto), elige por ejemplo `tizon-tardio-01.jpg` y pulsa **Buscar parecidas**. Aparecen 5 fotos con su porcentaje de similitud, sin diagnóstico. Al pulsar una se muestran su **diagnóstico, descripción, qué hacer** y su fuente.
+5. Para guardar una foto propia, elige el cultivo, el diagnóstico si ya lo confirmaste y pulsa **Guardar foto del cultivo**. Se copia en `datos/fotos/`.
 
 ## Modelo de datos
 

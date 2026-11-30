@@ -19,3 +19,6 @@ datos/fotos/
 *.iml
 .DS_Store
 Thumbs.db
+
+# Ejecutable generado por empaquetar.ps1
+dist/

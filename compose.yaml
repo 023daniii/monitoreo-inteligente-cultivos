@@ -28,5 +28,30 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-invernadero}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-invernadero_local}
 
+  memoria:
+    build: ./python
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-monitoreo_inteligente_cultivos}
+      POSTGRES_USER: ${POSTGRES_USER:-invernadero}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-invernadero_local}
+    ports:
+      - "127.0.0.1:${MEMORIA_PORT:-8000}:8000"
+    volumes:
+      # Fotos de referencia y fotos propias: quedan en la carpeta datos/ del proyecto.
+      - ./datos:/app/datos
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/salud', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      # Al arrancar carga las 200 referencias que falten; la primera vez tarda unos minutos.
+      start_period: 10m
+
 volumes:
   postgres_data:
