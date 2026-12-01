@@ -1,0 +1,100 @@
+name: Pruebas y ejecutable
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: pgvector/pgvector:0.8.2-pg17-bookworm
+        env:
+          POSTGRES_DB: monitoreo_inteligente_cultivos
+          POSTGRES_USER: invernadero
+          POSTGRES_PASSWORD: invernadero_local
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U invernadero -d monitoreo_inteligente_cultivos"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      PGHOST: 127.0.0.1
+      PGUSER: invernadero
+      PGPASSWORD: invernadero_local
+      PGDATABASE: monitoreo_inteligente_cultivos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Crear la base (esquema, catálogos y datos demo)
+        run: |
+          for archivo in database/01_esquema.sql database/02_catalogos.sql database/03_datos_demo.sql; do
+            psql -v ON_ERROR_STOP=1 -q -f "$archivo"
+          done
+
+      - name: Pruebas SQL
+        run: psql -v ON_ERROR_STOP=1 -q -f database/pruebas.sql
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Pruebas Java (JUnit)
+        run: mvn -B -f java/pom.xml test
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pruebas Python
+        run: |
+          pip install "psycopg[binary]==3.2.13" "Pillow==11.3.0"
+          python -m unittest discover -s python -v
+
+  ejecutable:
+    needs: pruebas
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+
+      - name: Crear Invernaderos.exe con jpackage
+        shell: pwsh
+        run: ./empaquetar.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Invernaderos-windows
+          path: dist/Invernaderos
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Levantar todo con Docker (base, medidor y memoria visual)
+        run: |
+          cp .env.example .env
+          docker compose up -d --build --wait
+
+      - name: Comprobar la memoria visual con CLIP real
+        run: |
+          curl -fsS http://127.0.0.1:8000/salud | tee salud.json
+          python3 -c "import json; d = json.load(open('salud.json')); assert d['referencias'] == 200, d"
+          curl -fsS --data-binary @datos/consultas/tizon-tardio-01.jpg http://127.0.0.1:8000/vector \
+            | python3 -c "import json, sys; v = json.load(sys.stdin)['vector']; assert len(v) == 512; print('vector', len(v))"
+          curl -fsS -o /dev/null -w "foto HTTP %{http_code}\n" \
+            "http://127.0.0.1:8000/foto?ruta=datos/referencias/sana-04.jpg"
+
+      - name: Registros si algo falla
+        if: failure()
+        run: docker compose logs --no-color

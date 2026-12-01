@@ -1,48 +1,57 @@
 package ec.edu.epn.invernaderos.servicio;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
 import java.io.IOException;
-import java.io.InputStreamReader;
-import java.io.OutputStreamWriter;
+import java.net.ConnectException;
+import java.net.URI;
 import java.net.URISyntaxException;
-import java.nio.charset.Charset;
-import java.nio.charset.MalformedInputException;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
- * Puente con python/memoria_visual.py. El proceso se abre una vez y conserva CLIP cargado,
- * así cada búsqueda solo calcula un vector. Se intercambia una línea JSON por petición.
+ * Cliente del servicio de memoria visual (python/memoria_visual.py) que corre en Docker.
+ * La foto viaja como bytes por HTTP, así JavaFX no necesita Python instalado en el equipo.
+ * La dirección se cambia con la variable MEMORIA_URL (por defecto http://127.0.0.1:8000).
  */
 public final class MemoriaVisual implements AutoCloseable {
-    private final Path raiz;
-    private Process proceso;
-    private BufferedWriter entrada;
-    private BufferedReader salida;
-    private Path log;
+    private static final Duration CONEXION = Duration.ofSeconds(5);
+    private static final Duration CORTO = Duration.ofMinutes(2);
+    private static final Duration CARGA = Duration.ofMinutes(30);
+
+    private final URI base;
+    private final HttpClient cliente;
 
     public MemoriaVisual() {
-        this(encontrarRaiz());
+        this(URI.create(urlPorDefecto()));
     }
 
-    public MemoriaVisual(Path raiz) {
-        this.raiz = raiz;
+    public MemoriaVisual(URI base) {
+        this.base = URI.create(base.toString().replaceAll("/+$", "") + "/");
+        this.cliente = HttpClient.newBuilder().connectTimeout(CONEXION).build();
     }
 
-    public Path raiz() { return raiz; }
+    static String urlPorDefecto() {
+        String url = System.getenv("MEMORIA_URL");
+        return url == null || url.isBlank() ? "http://127.0.0.1:8000" : url.strip();
+    }
 
     /** Vector CLIP de 512 valores de la foto indicada. */
     public double[] vector(Path foto) throws IOException {
-        var pedido = new JsonObject();
-        pedido.addProperty("accion", "vector");
-        pedido.addProperty("ruta", foto.toAbsolutePath().toString());
-        var valores = pedir(pedido).getAsJsonArray("vector");
+        var valores = pedir(post("vector", Map.of(), Files.readAllBytes(foto), CORTO)).getAsJsonArray("vector");
         double[] vector = new double[valores.size()];
         for (int i = 0; i < vector.length; i++) vector[i] = valores.get(i).getAsDouble();
         return vector;
@@ -50,122 +59,115 @@ public final class MemoriaVisual implements AutoCloseable {
 
     /** Guarda una foto propia del cultivo. Devuelve {"id", "nueva"}. */
     public JsonObject registrar(Path foto, int cultivo, String diagnostico, String etiqueta) throws IOException {
-        var pedido = new JsonObject();
-        pedido.addProperty("accion", "registrar");
-        pedido.addProperty("ruta", foto.toAbsolutePath().toString());
-        pedido.addProperty("cultivo", cultivo);
-        pedido.addProperty("diagnostico", diagnostico);
-        pedido.addProperty("etiqueta", etiqueta);
-        return pedir(pedido);
+        var parametros = new LinkedHashMap<String, String>();
+        parametros.put("cultivo", Integer.toString(cultivo));
+        parametros.put("diagnostico", diagnostico);
+        parametros.put("etiqueta", etiqueta);
+        return pedir(post("registrar", parametros, Files.readAllBytes(foto), CORTO));
     }
 
     /** Registra las 200 fotos de datos/referencias que falten. Devuelve {"total", "nuevas"}. */
     public JsonObject cargarReferencias() throws IOException {
-        var pedido = new JsonObject();
-        pedido.addProperty("accion", "cargar");
-        return pedir(pedido);
+        return pedir(post("cargar", Map.of(), new byte[0], CARGA));
     }
 
-    private synchronized JsonObject pedir(JsonObject pedido) throws IOException {
-        iniciar();
+    /** Bytes de una foto registrada (ruta guardada en la base, p. ej. datos/referencias/x.jpg); null si no existe. */
+    public byte[] imagen(String ruta) throws IOException {
+        var pedido = HttpRequest.newBuilder(direccion("foto", Map.of("ruta", ruta))).timeout(CORTO).GET().build();
+        var respuesta = enviar(pedido, HttpResponse.BodyHandlers.ofByteArray());
+        if (respuesta.statusCode() == 404) return null;
+        if (respuesta.statusCode() != 200) {
+            throw new IOException(error(new String(respuesta.body(), StandardCharsets.UTF_8), respuesta.statusCode()));
+        }
+        return respuesta.body();
+    }
+
+    private HttpRequest post(String ruta, Map<String, String> parametros, byte[] cuerpo, Duration espera) {
+        return HttpRequest.newBuilder(direccion(ruta, parametros))
+            .timeout(espera)
+            .header("Content-Type", "application/octet-stream")
+            .POST(HttpRequest.BodyPublishers.ofByteArray(cuerpo))
+            .build();
+    }
+
+    URI direccion(String ruta, Map<String, String> parametros) {
+        String consulta = consulta(parametros);
+        return base.resolve(ruta + (consulta.isEmpty() ? "" : "?" + consulta));
+    }
+
+    /** Parámetros de la URL codificados; se omiten los vacíos. */
+    static String consulta(Map<String, String> parametros) {
+        return parametros.entrySet().stream()
+            .filter(e -> e.getValue() != null && !e.getValue().isBlank())
+            .map(e -> codificar(e.getKey()) + "=" + codificar(e.getValue()))
+            .collect(Collectors.joining("&"));
+    }
+
+    private static String codificar(String texto) {
+        return URLEncoder.encode(texto, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private JsonObject pedir(HttpRequest pedido) throws IOException {
+        var respuesta = enviar(pedido, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        JsonObject json;
         try {
-            entrada.write(pedido.toString());
-            entrada.newLine();
-            entrada.flush();
-            String linea;
-            // Se ignora cualquier texto que no sea la respuesta JSON.
-            while ((linea = salida.readLine()) != null && !linea.startsWith("{")) { }
-            if (linea == null) throw new IOException("Python se cerró. " + ultimaLinea(log));
-            var respuesta = JsonParser.parseString(linea).getAsJsonObject();
-            if (!respuesta.get("ok").getAsBoolean()) throw new IOException(respuesta.get("error").getAsString());
-            return respuesta;
-        } catch (IOException error) {
-            if (!proceso.isAlive()) cerrarProceso();
-            throw error;
+            json = JsonParser.parseString(respuesta.body()).getAsJsonObject();
+        } catch (JsonParseException | IllegalStateException error) {
+            throw new IOException("Respuesta inesperada de la memoria visual (HTTP " + respuesta.statusCode() + ").");
         }
+        if (respuesta.statusCode() != 200 || !json.has("ok") || !json.get("ok").getAsBoolean()) {
+            throw new IOException(error(respuesta.body(), respuesta.statusCode()));
+        }
+        return json;
     }
 
-    private void iniciar() throws IOException {
-        if (proceso != null && proceso.isAlive()) return;
-        cerrarProceso();
-        String ejecutable = interprete();
-        var comando = List.of(ejecutable, raiz.resolve("python/memoria_visual.py").toString(), "servidor");
-        var constructor = new ProcessBuilder(comando).directory(raiz.toFile());
-        constructor.environment().put("PYTHONIOENCODING", "utf-8");
-        log = Files.createTempFile("memoria-visual-", ".log");
-        constructor.redirectError(log.toFile());
+    private <T> HttpResponse<T> enviar(HttpRequest pedido, HttpResponse.BodyHandler<T> manejador) throws IOException {
         try {
-            proceso = constructor.start();
-        } catch (IOException error) {
-            throw new IOException("No se pudo iniciar Python (" + ejecutable + "). " + ayuda(), error);
+            return cliente.send(pedido, manejador);
+        } catch (ConnectException error) {
+            throw new IOException(sinConexion(), error);
+        } catch (HttpTimeoutException error) {
+            throw new IOException("La memoria visual tardó demasiado en responder.", error);
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Se canceló la petición a la memoria visual.", error);
         }
-        entrada = new BufferedWriter(new OutputStreamWriter(proceso.getOutputStream(), StandardCharsets.UTF_8));
-        salida = new BufferedReader(new InputStreamReader(proceso.getInputStream(), StandardCharsets.UTF_8));
     }
 
-    private String interprete() {
-        String elegido = System.getenv("INVERNADEROS_PYTHON");
-        if (elegido != null && !elegido.isBlank()) return elegido;
-        boolean windows = System.getProperty("os.name").startsWith("Windows");
-        var local = raiz.resolve(windows ? ".venv/Scripts/python.exe" : ".venv/bin/python");
-        return Files.isRegularFile(local) ? local.toString() : (windows ? "python" : "python3");
+    String sinConexion() {
+        return "No se pudo conectar con la memoria visual en " + base
+            + ". Desde la carpeta del proyecto ejecuta: docker compose up -d --wait";
     }
 
-    static String ayuda() {
-        boolean windows = System.getProperty("os.name").startsWith("Windows");
-        return "Desde la carpeta del proyecto ejecuta "
-            + (windows ? "py -3.12 .\\python\\preparar.py" : "python3.12 python/preparar.py") + " y vuelve a intentarlo.";
-    }
-
-    /** Última línea del registro de errores de Python, con o sin UTF-8 (el lanzador de Windows usa windows-1252). */
-    static String ultimaLinea(Path archivo) {
-        if (archivo == null || !Files.exists(archivo)) return ayuda();
-        String texto;
+    /** Mensaje de error que devuelve el servicio en {"ok": false, "error": "..."}. */
+    static String error(String cuerpo, int estado) {
         try {
-            try {
-                texto = Files.readString(archivo, StandardCharsets.UTF_8);
-            } catch (MalformedInputException error) {
-                texto = new String(Files.readAllBytes(archivo), Charset.forName("windows-1252"));
-            }
-        } catch (IOException error) {
-            return ayuda();
+            var json = JsonParser.parseString(cuerpo).getAsJsonObject();
+            if (json.has("error")) return json.get("error").getAsString();
+        } catch (RuntimeException ignorada) {
+            // No era JSON: se informa el código HTTP.
         }
-        String ultima = texto.lines().filter(l -> !l.isBlank()).reduce((a, b) -> b).orElse("");
-        if (ultima.isEmpty()) return ayuda();
-        return ultima.contains("ModuleNotFoundError") ? ultima + "\n" + ayuda() : ultima;
+        return "La memoria visual respondió con el código HTTP " + estado + ".";
     }
 
-    private void cerrarProceso() {
-        if (proceso != null) proceso.destroy();
-        proceso = null;
-        if (log != null) {
-            try {
-                Files.deleteIfExists(log);
-            } catch (IOException ignorada) {
-                // Es un archivo temporal; el sistema lo limpiará.
-            }
-        }
-        log = null;
+    @Override public void close() {
+        // HttpClient no necesita cierre explícito en Java 17.
     }
 
-    @Override public synchronized void close() {
-        cerrarProceso();
-    }
-
-    /** Carpeta del proyecto: la que contiene python/memoria_visual.py. */
-    public static Path encontrarRaiz() {
-        var actual = Path.of("").toAbsolutePath().normalize();
-        var lugares = new ArrayList<Path>(List.of(actual));
+    /** Carpeta datos/consultas del proyecto, para abrir ahí el selector de fotos; null si no se encuentra. */
+    public static Path carpetaConsultas() {
+        var lugares = new ArrayList<Path>(List.of(Path.of("").toAbsolutePath().normalize()));
         try {
             lugares.add(Path.of(MemoriaVisual.class.getProtectionDomain().getCodeSource().getLocation().toURI()));
-        } catch (URISyntaxException | SecurityException ignorada) {
+        } catch (URISyntaxException | SecurityException | NullPointerException ignorada) {
             // Basta con el directorio de trabajo.
         }
         for (var lugar : lugares) {
             for (var candidato = lugar; candidato != null; candidato = candidato.getParent()) {
-                if (Files.isRegularFile(candidato.resolve("python/memoria_visual.py"))) return candidato;
+                var consultas = candidato.resolve("datos/consultas");
+                if (Files.isDirectory(consultas)) return consultas;
             }
         }
-        return actual;
+        return null;
     }
 }

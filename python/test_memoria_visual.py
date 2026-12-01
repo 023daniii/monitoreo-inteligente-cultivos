@@ -1,16 +1,20 @@
-"""Pruebas de la memoria visual. Requieren la base de Docker sin fotos registradas.
+"""Pruebas de la memoria visual.
 
     python -m unittest discover -s python -v
+ServicioHttpTest no necesita la base. MemoriaVisualTest requiere la base de Docker sin fotos registradas.
 Con PROBAR_CLIP=1 también se prueba el modelo real (descarga unos 338 MiB la primera vez).
 """
 from hashlib import sha256
-import io
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import memoria_visual as mv
 
@@ -20,6 +24,69 @@ CONSULTAS = mv.RAIZ / "datos" / "consultas"
 def vector_falso(contenido):
     """Vector determinista de 512 valores derivado del hash de la foto."""
     return [byte / 255 for byte in sha256(contenido).digest()] * 16
+
+
+class Servicio:
+    """Levanta el servicio HTTP en un puerto libre durante una prueba."""
+    def __enter__(self):
+        self.servidor = mv.ThreadingHTTPServer(("127.0.0.1", 0), mv.Manejador)
+        threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.servidor.server_address[1]}"
+        return self
+
+    def __exit__(self, *errores):
+        self.servidor.shutdown()
+        self.servidor.server_close()
+
+    def pedir(self, ruta, cuerpo=None, metodo=None):
+        pedido = Request(self.base + ruta, data=cuerpo, method=metodo or ("POST" if cuerpo is not None else "GET"))
+        try:
+            with urlopen(pedido, timeout=10) as respuesta:
+                return respuesta.status, respuesta.headers.get("Content-Type"), respuesta.read()
+        except HTTPError as error:
+            return error.code, error.headers.get("Content-Type"), error.read()
+
+
+class ServicioHttpTest(unittest.TestCase):
+    """Lo que JavaFX pide por HTTP: vector de una foto y la foto de una referencia."""
+    def setUp(self):
+        parche = patch.object(mv, "generar_embedding", side_effect=vector_falso)
+        parche.start()
+        self.addCleanup(parche.stop)
+
+    def test_vector_de_una_foto(self):
+        foto = (CONSULTAS / "septoria-01.jpg").read_bytes()
+        with Servicio() as servicio:
+            estado, _, cuerpo = servicio.pedir("/vector", foto)
+            respuesta = json.loads(cuerpo)
+            self.assertEqual(estado, 200)
+            self.assertTrue(respuesta["ok"])
+            self.assertEqual(respuesta["vector"], vector_falso(foto))
+
+            estado, _, cuerpo = servicio.pedir("/vector", b"no es una foto")
+            self.assertEqual(estado, 400)
+            self.assertEqual(json.loads(cuerpo), {"ok": False, "error": "El archivo no es una imagen válida."})
+
+            estado, _, cuerpo = servicio.pedir("/vector", b"")
+            self.assertEqual(estado, 400)
+            self.assertIn("No llegó ninguna foto", json.loads(cuerpo)["error"])
+
+    def test_sirve_solo_fotos_dentro_de_datos(self):
+        with Servicio() as servicio:
+            estado, tipo, cuerpo = servicio.pedir("/foto?ruta=" + quote("datos/consultas/sana-01.jpg"))
+            self.assertEqual((estado, tipo), (200, "image/jpeg"))
+            self.assertEqual(cuerpo, (CONSULTAS / "sana-01.jpg").read_bytes())
+            for ruta in ("datos/../python/memoria_visual.py", "../etc/passwd", "datos/referencias/referencias.csv"):
+                self.assertEqual(servicio.pedir("/foto?ruta=" + quote(ruta))[0], 400, ruta)
+            self.assertEqual(servicio.pedir("/foto?ruta=" + quote("datos/consultas/no-existe.jpg"))[0], 404)
+            self.assertEqual(servicio.pedir("/otra")[0], 404)
+
+    def test_registrar_exige_cultivo(self):
+        foto = (CONSULTAS / "sana-01.jpg").read_bytes()
+        with Servicio() as servicio:
+            estado, _, cuerpo = servicio.pedir("/registrar", foto)
+            self.assertEqual(estado, 400)
+            self.assertEqual(json.loads(cuerpo)["error"], "Falta el cultivo de la foto.")
 
 
 class MemoriaVisualTest(unittest.TestCase):
@@ -74,16 +141,24 @@ class MemoriaVisualTest(unittest.TestCase):
         with mv.conectar() as conexion:
             self.assertEqual(conexion.execute("SELECT count(*) FROM registro_fotografico").fetchone()[0], 0)
 
-    def test_servidor_responde_una_linea_json_por_peticion(self):
-        entrada = io.StringIO(
-            json.dumps({"accion": "vector", "ruta": str(CONSULTAS / "septoria-01.jpg")}) + "\n"
-            + json.dumps({"accion": "vector", "ruta": "no-existe.jpg"}) + "\n"
-            + json.dumps({"accion": "otra"}) + "\n")
-        salida = io.StringIO()
-        mv.servidor(entrada, salida)
-        respuestas = [json.loads(linea) for linea in salida.getvalue().splitlines()]
-        self.assertEqual([r["ok"] for r in respuestas], [True, False, False])
-        self.assertEqual(len(respuestas[0]["vector"]), 512)
+    def test_servicio_registra_foto_propia_y_carga_referencias(self):
+        with mv.conectar() as conexion:
+            cultivo = conexion.execute("SELECT min(id_cultivo) FROM cultivo").fetchone()[0]
+        foto = (CONSULTAS / "moho-hoja-01.jpg").read_bytes()
+        with TemporaryDirectory(dir=mv.DATOS) as temporal, patch.object(mv, "FOTOS_PROPIAS", Path(temporal)), \
+                Servicio() as servicio:
+            ruta = f"/registrar?cultivo={cultivo}&diagnostico=DIAG_MOHO_HOJA&etiqueta={quote('Hoja baja')}"
+            estado, _, cuerpo = servicio.pedir(ruta, foto)
+            respuesta = json.loads(cuerpo)
+            self.assertEqual((estado, respuesta["ok"], respuesta["nueva"]), (200, True, True), respuesta)
+            self.assertEqual(json.loads(servicio.pedir(ruta, foto)[2])["nueva"], False)
+            copia = next(Path(temporal).iterdir())
+            self.assertEqual(copia.read_bytes(), foto)
+            estado, _, cuerpo = servicio.pedir("/foto?ruta=" + quote(copia.relative_to(mv.RAIZ).as_posix()))
+            self.assertEqual((estado, cuerpo), (200, foto))
+
+            self.assertEqual(json.loads(servicio.pedir("/cargar", b"")[2]), {"ok": True, "total": 200, "nuevas": 200})
+            self.assertEqual(json.loads(servicio.pedir("/salud")[2]), {"ok": True, "referencias": 200})
 
     @unittest.skipUnless(os.getenv("PROBAR_CLIP") == "1", "Activa PROBAR_CLIP=1 para usar el modelo real")
     def test_clip_real(self):
