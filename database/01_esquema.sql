@@ -1,4 +1,9 @@
 -- Esquema físico del MER: 9 tablas, 17 claves foráneas y la extensión pgvector.
+-- Distribución (00_base_de_datos.sql crea los tablespaces):
+--   ts_maestros      → terreno, invernadero, catalogo, sensor, cultivo, regla
+--   ts_transaccional → medicion, alerta
+--   ts_fotos         → registro_fotografico
+--   ts_indices       → todos los índices, incluidas las claves primarias y únicas
 BEGIN;
 
 CREATE EXTENSION vector;
@@ -12,7 +17,7 @@ END;
 $$;
 
 CREATE TABLE terreno (
-    id_terreno serial PRIMARY KEY,
+    id_terreno serial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     nombre varchar(100) NOT NULL,
     direccion varchar(200) NOT NULL,
     latitud numeric(9,6) NOT NULL CHECK (latitud BETWEEN -90 AND 90),
@@ -21,10 +26,10 @@ CREATE TABLE terreno (
     estado boolean NOT NULL DEFAULT true,
     fecha_creacion timestamp NOT NULL DEFAULT LOCALTIMESTAMP,
     fecha_modificacion timestamp
-);
+) TABLESPACE ts_maestros;
 
 CREATE TABLE invernadero (
-    id_invernadero serial PRIMARY KEY,
+    id_invernadero serial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_terreno integer NOT NULL REFERENCES terreno,
     nombre varchar(100) NOT NULL,
     largo_m numeric(8,2) NOT NULL CHECK (largo_m > 0),
@@ -33,15 +38,15 @@ CREATE TABLE invernadero (
     estado boolean NOT NULL DEFAULT true,
     fecha_creacion timestamp NOT NULL DEFAULT LOCALTIMESTAMP,
     fecha_modificacion timestamp
-);
+) TABLESPACE ts_maestros;
 
 -- Jerarquía de valores: categoría raíz -> valor -> subvalor.
 -- Las magnitudes cuelgan del tipo de sensor que las mide (CAT_TIPO_SENSOR -> SEN_TEMP -> MED_TEMP_AMB).
 -- descripcion y recomendacion se usan, por ejemplo, en los diagnósticos de las fotos.
 CREATE TABLE catalogo (
-    id_catalogo serial PRIMARY KEY,
+    id_catalogo serial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_padre integer REFERENCES catalogo CHECK (id_padre <> id_catalogo),
-    codigo varchar(50) NOT NULL UNIQUE,
+    codigo varchar(50) NOT NULL UNIQUE USING INDEX TABLESPACE ts_indices,
     nombre varchar(100) NOT NULL,
     unidad varchar(20),
     descripcion text,
@@ -49,33 +54,33 @@ CREATE TABLE catalogo (
     estado boolean NOT NULL DEFAULT true,
     fecha_creacion timestamp NOT NULL DEFAULT LOCALTIMESTAMP,
     fecha_modificacion timestamp
-);
+) TABLESPACE ts_maestros;
 
 CREATE TABLE sensor (
-    id_sensor serial PRIMARY KEY,
+    id_sensor serial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_invernadero integer NOT NULL REFERENCES invernadero,
     id_tipo_sensor integer NOT NULL REFERENCES catalogo,
-    codigo varchar(50) NOT NULL UNIQUE,
+    codigo varchar(50) NOT NULL UNIQUE USING INDEX TABLESPACE ts_indices,
     ubicacion varchar(150) NOT NULL,
     fecha_instalacion date NOT NULL,
     metadatos jsonb,
     estado boolean NOT NULL DEFAULT true,
     fecha_creacion timestamp NOT NULL DEFAULT LOCALTIMESTAMP,
     fecha_modificacion timestamp
-);
+) TABLESPACE ts_maestros;
 
 CREATE TABLE medicion (
-    id_medicion bigserial PRIMARY KEY,
+    id_medicion bigserial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_sensor integer NOT NULL REFERENCES sensor,
     id_tipo_medicion integer NOT NULL REFERENCES catalogo,
     fecha_hora timestamp NOT NULL,
     valor numeric(12,4) NOT NULL,
     metadatos jsonb,
-    CONSTRAINT medicion_uq3 UNIQUE (id_sensor, id_tipo_medicion, fecha_hora)
-);
+    CONSTRAINT medicion_uq3 UNIQUE (id_sensor, id_tipo_medicion, fecha_hora) USING INDEX TABLESPACE ts_indices
+) TABLESPACE ts_transaccional;
 
 CREATE TABLE cultivo (
-    id_cultivo serial PRIMARY KEY,
+    id_cultivo serial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_invernadero integer NOT NULL REFERENCES invernadero,
     id_tipo_cultivo integer NOT NULL REFERENCES catalogo,
     nombre varchar(100) NOT NULL,
@@ -84,10 +89,10 @@ CREATE TABLE cultivo (
     fecha_cosecha_real date CHECK (fecha_cosecha_real >= fecha_siembra),
     fecha_creacion timestamp NOT NULL DEFAULT LOCALTIMESTAMP,
     fecha_modificacion timestamp
-);
+) TABLESPACE ts_maestros;
 
 CREATE TABLE regla (
-    id_regla serial PRIMARY KEY,
+    id_regla serial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_tipo_cultivo integer NOT NULL REFERENCES catalogo,
     id_tipo_medicion integer NOT NULL REFERENCES catalogo,
     id_severidad integer NOT NULL REFERENCES catalogo,
@@ -97,11 +102,12 @@ CREATE TABLE regla (
     estado boolean NOT NULL DEFAULT true,
     fecha_creacion timestamp NOT NULL DEFAULT LOCALTIMESTAMP,
     fecha_modificacion timestamp,
-    CONSTRAINT regla_uq2 UNIQUE (id_tipo_cultivo, id_tipo_medicion, operador, umbral)
-);
+    CONSTRAINT regla_uq2 UNIQUE (id_tipo_cultivo, id_tipo_medicion, operador, umbral) USING INDEX TABLESPACE ts_indices
+) TABLESPACE ts_maestros;
 
+-- fillfactor 90: cada página deja 10 % libre, porque la alerta se actualiza al resolverla o adjuntar evidencia.
 CREATE TABLE alerta (
-    id_alerta bigserial PRIMARY KEY,
+    id_alerta bigserial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_regla integer NOT NULL REFERENCES regla,
     id_medicion bigint NOT NULL REFERENCES medicion,
     id_cultivo integer NOT NULL REFERENCES cultivo,
@@ -112,15 +118,15 @@ CREATE TABLE alerta (
     fecha_hora timestamp NOT NULL,
     fecha_resolucion timestamp CHECK (fecha_resolucion >= fecha_hora),
     fecha_modificacion timestamp,
-    CONSTRAINT alerta_uq1 UNIQUE (id_regla, id_medicion, id_cultivo),
+    CONSTRAINT alerta_uq1 UNIQUE (id_regla, id_medicion, id_cultivo) USING INDEX TABLESPACE ts_indices,
     CONSTRAINT alerta_evidencia_completa CHECK (
         num_nonnulls(evidencia_foto, formato_evidencia, fecha_captura_evidencia) IN (0, 3)
     )
-);
+) WITH (fillfactor = 90) TABLESPACE ts_transaccional;
 
 -- Memoria visual: cada referencia del dataset apunta a su diagnóstico en el catálogo.
 CREATE TABLE registro_fotografico (
-    id_foto bigserial PRIMARY KEY,
+    id_foto bigserial PRIMARY KEY USING INDEX TABLESPACE ts_indices,
     id_cultivo integer REFERENCES cultivo ON DELETE RESTRICT,
     id_diagnostico integer REFERENCES catalogo,
     ruta_imagen text NOT NULL,
@@ -134,23 +140,23 @@ CREATE TABLE registro_fotografico (
     modelo_embedding varchar(80) NOT NULL,
     estado boolean NOT NULL DEFAULT true,
     hash_imagen char(64) NOT NULL,
-    CONSTRAINT registro_fotografico_uq4 UNIQUE (hash_imagen),
+    CONSTRAINT registro_fotografico_uq4 UNIQUE (hash_imagen) USING INDEX TABLESPACE ts_indices,
     CONSTRAINT foto_cultivo_segun_origen CHECK ((origen = 'PROPIA') = (id_cultivo IS NOT NULL)),
     CONSTRAINT foto_dataset_completa CHECK (
         origen <> 'DATASET' OR (fuente IS NOT NULL AND licencia IS NOT NULL AND id_diagnostico IS NOT NULL)
     )
-);
+) TABLESPACE ts_fotos;
 
--- Índices para las uniones frecuentes. Las FK hacia catalogo no se indexan: es una tabla pequeña
--- que se consulta por su clave primaria. Con 200 referencias la búsqueda vectorial exacta
+-- Índices para las uniones frecuentes, todos en ts_indices. Las FK hacia catalogo no se indexan: es una tabla
+-- pequeña que se consulta por su clave primaria. Con 200 referencias la búsqueda vectorial exacta
 -- (sin índice HNSW) es rápida y no pierde resultados.
-CREATE INDEX medicion_sensor_fecha_idx ON medicion (id_sensor, fecha_hora);
-CREATE INDEX invernadero_terreno_idx ON invernadero (id_terreno);
-CREATE INDEX sensor_invernadero_idx ON sensor (id_invernadero);
-CREATE INDEX cultivo_invernadero_idx ON cultivo (id_invernadero);
-CREATE INDEX alerta_medicion_idx ON alerta (id_medicion);
-CREATE INDEX alerta_cultivo_idx ON alerta (id_cultivo);
-CREATE INDEX registro_fotografico_cultivo_idx ON registro_fotografico (id_cultivo);
+CREATE INDEX medicion_sensor_fecha_idx ON medicion (id_sensor, fecha_hora) TABLESPACE ts_indices;
+CREATE INDEX invernadero_terreno_idx ON invernadero (id_terreno) TABLESPACE ts_indices;
+CREATE INDEX sensor_invernadero_idx ON sensor (id_invernadero) TABLESPACE ts_indices;
+CREATE INDEX cultivo_invernadero_idx ON cultivo (id_invernadero) TABLESPACE ts_indices;
+CREATE INDEX alerta_medicion_idx ON alerta (id_medicion) TABLESPACE ts_indices;
+CREATE INDEX alerta_cultivo_idx ON alerta (id_cultivo) TABLESPACE ts_indices;
+CREATE INDEX registro_fotografico_cultivo_idx ON registro_fotografico (id_cultivo) TABLESPACE ts_indices;
 
 -- Categoría raíz y nivel de un valor del catálogo (1 = hijo directo de la categoría).
 CREATE FUNCTION catalogo_categoria(integer, OUT raiz varchar, OUT nivel integer)
