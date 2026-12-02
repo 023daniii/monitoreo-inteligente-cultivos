@@ -25,7 +25,8 @@ SELECT coalesce(t.spcname, 'pg_default') AS tablespace,
        CASE c.relkind WHEN 'r' THEN 'tabla' ELSE 'índice' END AS tipo,
        c.relname AS objeto,
        CASE WHEN c.relkind = 'i' THEN i.indrelid::regclass::text ELSE '' END AS de_la_tabla,
-       pg_size_pretty(pg_total_relation_size(c.oid)) AS tamano
+       -- La tabla sin sus índices (esos están en ts_indices).
+       pg_size_pretty(CASE c.relkind WHEN 'r' THEN pg_table_size(c.oid) ELSE pg_relation_size(c.oid) END) AS tamano
 FROM pg_class AS c
 LEFT JOIN pg_tablespace AS t ON t.oid = c.reltablespace
 LEFT JOIN pg_index AS i ON i.indexrelid = c.oid
