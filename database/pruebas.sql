@@ -13,6 +13,31 @@ BEGIN
     IF current_setting('TimeZone') <> 'America/Guayaquil' THEN
         RAISE EXCEPTION 'La base no está en hora de Ecuador (%)', current_setting('TimeZone');
     END IF;
+
+    -- Distribución: cada tabla en su tablespace y todos los índices (también PK y UNIQUE) en ts_indices.
+    IF EXISTS (
+        SELECT FROM (VALUES ('terreno', 'ts_maestros'), ('invernadero', 'ts_maestros'), ('catalogo', 'ts_maestros'),
+                            ('sensor', 'ts_maestros'), ('cultivo', 'ts_maestros'), ('regla', 'ts_maestros'),
+                            ('medicion', 'ts_transaccional'), ('alerta', 'ts_transaccional'),
+                            ('registro_fotografico', 'ts_fotos')) AS esperado (tabla, tablespace)
+        LEFT JOIN pg_class AS c ON c.relname = esperado.tabla AND c.relnamespace = 'public'::regnamespace
+        LEFT JOIN pg_tablespace AS t ON t.oid = c.reltablespace
+        WHERE t.spcname IS DISTINCT FROM esperado.tablespace
+    ) OR EXISTS (
+        SELECT FROM pg_class AS c LEFT JOIN pg_tablespace AS t ON t.oid = c.reltablespace
+        WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'i' AND t.spcname IS DISTINCT FROM 'ts_indices'
+    ) THEN
+        RAISE EXCEPTION 'Hay tablas o índices fuera de su tablespace';
+    END IF;
+    IF current_setting('max_wal_size') <> '2GB' OR current_setting('min_wal_size') <> '256MB' THEN
+        RAISE EXCEPTION 'Los límites del log no están configurados (max_wal_size = %)', current_setting('max_wal_size');
+    END IF;
+    -- Collation en español: la ñ va entre la n y la o.
+    IF (SELECT datlocprovider FROM pg_database WHERE datname = current_database()) <> 'i'
+       OR (SELECT string_agg(palabra, ',' ORDER BY palabra) FROM unnest(ARRAY['oso', 'ñandú', 'nube']) AS palabra)
+          <> 'nube,ñandú,oso' THEN
+        RAISE EXCEPTION 'La base no ordena en español';
+    END IF;
     IF (SELECT count(*) FROM catalogo c JOIN catalogo p ON p.id_catalogo = c.id_padre
         WHERE p.codigo = 'CAT_DIAGNOSTICO' AND c.descripcion IS NOT NULL AND c.recomendacion IS NOT NULL) <> 8 THEN
         RAISE EXCEPTION 'Faltan diagnósticos con descripción y recomendación';

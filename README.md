@@ -28,7 +28,8 @@ servicio "memoria" (Python + CLIP) ── 2. vector de 512 ──┘            
 ## Estructura
 
 ```text
-database/   01_esquema.sql · 02_catalogos.sql · 03_datos_demo.sql · pruebas.sql · Dockerfile
+database/   00_base_de_datos.sql · 01_esquema.sql · 02_catalogos.sql · 03_datos_demo.sql
+            distribucion.sql · pruebas.sql · Dockerfile
 java/       Proyecto Maven (interfaz, DAO, servicios, pruebas JUnit) · Dockerfile del medidor horario
 python/     memoria_visual.py · requirements.txt · test_memoria_visual.py · Dockerfile del servicio de IA
 datos/      referencias/ (200 fotos + referencias.csv) · consultas/ (8 fotos para probar) · fotos/ (fotos propias, local)
@@ -48,9 +49,10 @@ docker compose up -d --build --wait
 
 Después abre **`Invernaderos.exe`**. No hace falta instalar Java ni Python: el paquete trae su propio Java.
 
-- `docker compose up` crea la base con el esquema, los catálogos y los datos de demostración; arranca el **medidor**, que toma una lectura por sensor cada hora aunque la ventana esté cerrada, y el servicio **memoria**, que carga solo las **200 fotos de referencia**.
+- `docker compose up` crea la base con su script (tablespaces, log aparte, esquema, catálogos y datos de demostración); arranca el **medidor**, que toma una lectura por sensor cada hora aunque la ventana esté cerrada, y el servicio **memoria**, que carga solo las **200 fotos de referencia**.
 - La primera vez construye la imagen de IA (descarga PyTorch y CLIP, unos 1,5 GB en total) y tarda varios minutos. Las siguientes veces arranca en segundos.
-- Para apagarlo: `docker compose down`. Los datos quedan guardados en el volumen de Docker.
+- Para apagarlo: `docker compose down`. Los datos quedan guardados en los volúmenes de Docker.
+- **Si ya tenías la base de una versión anterior**, bórrala una vez para que se cree con los tablespaces: `docker compose down -v` y luego `docker compose up -d --build --wait`. Se pierden las mediciones y las fotos propias guardadas en la base; lo demás se carga solo.
 
 ### De dónde sale Invernaderos.exe
 
@@ -78,6 +80,35 @@ Nueve tablas y 17 claves foráneas ([esquema](database/01_esquema.sql), [MER edi
   - la alerta corresponda a una regla que realmente se incumple, para un cultivo vigente del mismo invernadero;
   - el estado *Resuelta* tenga fecha de resolución.
 - La base trabaja en hora de Ecuador (`America/Guayaquil`) y tiene índices en las claves foráneas usadas en las uniones.
+
+## Distribución de la base
+
+La base no se crea con los valores por defecto: [00_base_de_datos.sql](database/00_base_de_datos.sql) la crea por script, reparte las tablas en **tablespaces** (el equivalente de los *filegroups* de SQL Server) y deja el **log** en otro lugar. Cada parte es un volumen de Docker distinto; en producción cada una iría en su propio disco.
+
+| Parte | SQL Server | Volumen | Contenido |
+|---|---|---|---|
+| `pg_default` | PRIMARY | `postgres_data` | Solo el catálogo interno de PostgreSQL |
+| `ts_maestros` | filegroup | `ts_maestros` | `terreno`, `invernadero`, `catalogo`, `sensor`, `cultivo`, `regla`: cambian poco |
+| `ts_transaccional` | filegroup | `ts_transaccional` | `medicion`, `alerta`: crecen cada hora y son las más consultadas |
+| `ts_fotos` | filegroup | `ts_fotos` | `registro_fotografico`: vectores de 512 valores, lo más pesado |
+| `ts_indices` | filegroup | `ts_indices` | Los 22 índices, incluidas las claves primarias y únicas |
+| WAL (log) | archivo `.ldf` | `postgres_wal` | Registro de transacciones, fuera de la carpeta de datos |
+
+**Crecimiento.** PostgreSQL no tiene `SIZE`, `MAXSIZE` ni `FILEGROWTH` por archivo: las tablas crecen solas en su tablespace. Por eso se calibra lo que sí se puede:
+- **Log:** `min_wal_size = 256MB` es el log que se conserva y reutiliza; con `max_wal_size = 2GB`, al acercarse a ese tamaño se fuerza un checkpoint para que no siga creciendo.
+- **Discos rápidos:** `ts_transaccional` y `ts_indices` se declaran como SSD (`random_page_cost = 1.1`), así el planificador usa más sus índices.
+- **Espacio libre en `alerta`:** `fillfactor = 90` deja el 10 % de cada página libre, porque la alerta se actualiza al resolverla.
+- **Collation:** `ICU_LOCALE 'es-EC'`, para que la ñ se ordene entre la n y la o.
+
+**Cómo mostrarlo:**
+```powershell
+docker compose exec db psql -U invernadero -d monitoreo_inteligente_cultivos -f /scripts/distribucion.sql
+docker compose exec db ls -l /var/lib/postgresql/data/pg_wal
+```
+El primero lista los tablespaces con su ubicación y tamaño, qué tabla e índice hay en cada uno y los límites del log. El segundo muestra que `pg_wal` apunta al volumen del log. [pruebas.sql](database/pruebas.sql) comprueba toda esta distribución:
+```powershell
+docker compose exec db psql -U invernadero -d monitoreo_inteligente_cultivos -f /scripts/pruebas.sql
+```
 
 
 ## Procedencia de las fotos

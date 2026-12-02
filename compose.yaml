@@ -2,15 +2,25 @@ services:
   db:
     build: ./database
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-monitoreo_inteligente_cultivos}
+      # Docker no crea la base: la crea database/00_base_de_datos.sql con este nombre.
+      POSTGRES_DB: postgres
+      BASE_DATOS: ${POSTGRES_DB:-monitoreo_inteligente_cultivos}
       POSTGRES_USER: ${POSTGRES_USER:-invernadero}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-invernadero_local}
+      # Log (WAL) fuera de la carpeta de datos, en su propio volumen (≈ archivo .ldf aparte).
+      POSTGRES_INITDB_WALDIR: /var/lib/postgresql/wal/pg_wal
     ports:
       - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
+      # Un volumen por parte de la base (en producción, un disco por cada una).
       - postgres_data:/var/lib/postgresql/data
+      - postgres_wal:/var/lib/postgresql/wal
+      - ts_maestros:/var/lib/postgresql/tablespaces/ts_maestros
+      - ts_transaccional:/var/lib/postgresql/tablespaces/ts_transaccional
+      - ts_fotos:/var/lib/postgresql/tablespaces/ts_fotos
+      - ts_indices:/var/lib/postgresql/tablespaces/ts_indices
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$BASE_DATOS\""]
       interval: 2s
       timeout: 5s
       retries: 30
@@ -55,3 +65,8 @@ services:
 
 volumes:
   postgres_data:
+  postgres_wal:
+  ts_maestros:
+  ts_transaccional:
+  ts_fotos:
+  ts_indices:

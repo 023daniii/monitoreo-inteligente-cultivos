@@ -8,18 +8,6 @@ on:
 jobs:
   pruebas:
     runs-on: ubuntu-latest
-    services:
-      db:
-        image: pgvector/pgvector:0.8.2-pg17-bookworm
-        env:
-          POSTGRES_DB: monitoreo_inteligente_cultivos
-          POSTGRES_USER: invernadero
-          POSTGRES_PASSWORD: invernadero_local
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U invernadero -d monitoreo_inteligente_cultivos"
-          --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       PGHOST: 127.0.0.1
       PGUSER: invernadero
@@ -28,14 +16,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Crear la base (esquema, catálogos y datos demo)
+      - name: Crear la base con su script (tablespaces, WAL aparte, esquema y datos demo)
         run: |
-          for archivo in database/01_esquema.sql database/02_catalogos.sql database/03_datos_demo.sql; do
-            psql -v ON_ERROR_STOP=1 -q -f "$archivo"
-          done
+          cp .env.example .env
+          docker compose up -d --build --wait db
+
+      - name: Log (WAL) en su propio volumen
+        run: |
+          destino=$(docker compose exec -T db readlink /var/lib/postgresql/data/pg_wal)
+          echo "pg_wal -> $destino"
+          test "$destino" = /var/lib/postgresql/wal/pg_wal
 
       - name: Pruebas SQL
-        run: psql -v ON_ERROR_STOP=1 -q -f database/pruebas.sql
+        run: docker compose exec -T db psql -v ON_ERROR_STOP=1 -q -U invernadero -d monitoreo_inteligente_cultivos -f /scripts/pruebas.sql
+
+      - name: Distribución de la base
+        run: docker compose exec -T db psql -v ON_ERROR_STOP=1 -U invernadero -d monitoreo_inteligente_cultivos -f /scripts/distribucion.sql
+
+      - name: Registros si algo falla
+        if: failure()
+        run: docker compose logs --no-color db
 
       - uses: actions/setup-java@v4
         with:
