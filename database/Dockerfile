@@ -13,6 +13,8 @@ RUN mkdir -p /var/lib/postgresql/tablespaces/ts_maestros \
 # 00 crea los tablespaces y la base, y luego carga los archivos de base/ dentro de ella.
 COPY --chmod=644 00_base_de_datos.sql /docker-entrypoint-initdb.d/
 COPY --chmod=644 01_esquema.sql 02_catalogos.sql 03_datos_demo.sql /docker-entrypoint-initdb.d/base/
+RUN chmod 755 /docker-entrypoint-initdb.d/base
 
 # Scripts para revisar la base: docker compose exec db psql -U invernadero -d monitoreo_inteligente_cultivos -f /scripts/...
 COPY --chmod=644 distribucion.sql pruebas.sql /scripts/
+RUN chmod 755 /scripts
